@@ -317,6 +317,45 @@ def cleanup() -> None:
         shutil.rmtree(TEMP_ROOTS.pop(), ignore_errors=True)
 
 
+def test_tools_catalog_names_real_python_entry_points() -> None:
+    """`_tools` is how `help` surfaces the python half of the skill. A renamed or
+    deleted script must fail here, and a new entry point must be listed."""
+    catalog = json.loads(CATALOG.read_text(encoding="utf-8"))
+    tools = catalog.get("_tools")
+    assert isinstance(tools, list) and tools, "op_examples.json must carry a non-empty _tools list"
+    listed = set()
+    for entry in tools:
+        assert set(entry) == {"script", "summary", "command"}, entry
+        script = entry["script"]
+        assert (SKILL_ROOT / script).is_file(), f"_tools names a script that does not exist: {script}"
+        assert entry["summary"].strip() and entry["summary"].rstrip().endswith("."), entry
+        assert f"<skill>/{script}" in entry["command"], f"command must run {script}: {entry['command']}"
+        listed.add(script)
+    assert len(listed) == len(tools), "duplicate script in _tools"
+    on_disk = {str(path.relative_to(SKILL_ROOT)) for path in (SKILL_ROOT / "scripts").rglob("*.py")}
+    assert on_disk == listed, (
+        f"python entry points missing from _tools: {sorted(on_disk - listed)}; "
+        f"listed but gone: {sorted(listed - on_disk)}")
+
+
+def test_help_lists_the_python_tools_with_runnable_commands() -> None:
+    if not godot_available():
+        print("SKIP test_help_lists_the_python_tools_with_runnable_commands (no godot)")
+        return
+    project = fixture_copy()
+    payload = payload_of(dispatch(project, "help", {}))
+    tools = payload["tools"]
+    assert {tool["script"] for tool in tools} >= {"scripts/debug/lint_project.py", "scripts/docs/api_lookup.py"}, tools
+    for tool in tools:
+        assert "<skill>" not in tool["command"] and "<project>" not in tool["command"], tool
+        assert str(SKILL_ROOT / tool["script"]) in tool["command"], tool
+    lint = next(tool for tool in tools if tool["script"] == "scripts/debug/lint_project.py")
+    assert str(project.resolve()) in lint["command"], lint
+
+    text = dispatch(project, "help", {"format": "text"}).stdout
+    assert f"{len(tools)} python tools" in text and "scripts/debug/smoke_scenes.py" in text, text
+
+
 def main() -> None:
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     try:

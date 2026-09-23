@@ -14,6 +14,9 @@ var utils_script = preload("./utils.gd")
 
 const CATALOG_FILE := "op_examples.json"
 const DISPATCHER_FILE := "dispatcher.gd"
+# Catalog key holding the python entry points: [{script, summary, command}].
+# `script` is relative to the skill root; `command` may use <skill> and <project>.
+const TOOLS_KEY := "_tools"
 # Keys a batch operation owns itself, so an action inside `actions` never repeats
 # them. Trimmed off when an action_types entry is written as "@<operation>".
 const BATCH_OWNED_KEYS := ["scene_path", "save_path"]
@@ -58,6 +61,22 @@ func _print_list(table: Dictionary, catalog: Dictionary, format: String, dispatc
     var usage := "godot --headless --path %s --script %s <operation> '<json params>'" % [
         _project_dir(), _absolute(dispatcher_path)]
 
+    # Half of the skill is python entry points the dispatcher cannot run (they
+    # launch Godot themselves, or need no Godot at all). List them here so `help`
+    # stays the one place a caller discovers what exists; each prints its own
+    # flags with --help.
+    var skill_root := _absolute(dispatcher_path).get_base_dir().get_base_dir().get_base_dir()
+    var tools: Array = []
+    for tool_value in _array(catalog, TOOLS_KEY):
+        if not (tool_value is Dictionary):
+            continue
+        var tool_entry: Dictionary = tool_value
+        tools.append({
+            "script": _text(tool_entry, "script", ""),
+            "summary": _text(tool_entry, "summary", ""),
+            "command": _text(tool_entry, "command", "").replace("<skill>", skill_root).replace("<project>", _project_dir())
+        })
+
     if format == "text":
         print("%d operations. Parameters are one JSON object." % operations.size())
         print(usage)
@@ -65,13 +84,20 @@ func _print_list(table: Dictionary, catalog: Dictionary, format: String, dispatc
         print("Validate the catalog:   help '{\"check_examples\":true}'")
         for entry in operations:
             print("  %-26s %s" % [entry["op"], entry["summary"]])
+        if not tools.is_empty():
+            print("%d python tools — run them directly (not through the dispatcher); each takes --help:" % tools.size())
+            for tool in tools:
+                print("  %-34s %s" % [tool["script"], tool["summary"]])
+                print("      " + tool["command"])
         return
 
     print(JSON.stringify({
         "operations": operations,
         "count": operations.size(),
         "usage": usage,
-        "next": "help '{\"op\":\"<name>\"}' for that operation's parameters, an example, its gotchas, and a runnable command"
+        "next": "help '{\"op\":\"<name>\"}' for that operation's parameters, an example, its gotchas, and a runnable command",
+        "tools": tools,
+        "tools_note": "python entry points, run directly rather than through the dispatcher; each prints its flags with --help"
     }, "", false))
 
 func _print_operation(operation: String, table: Dictionary, catalog: Dictionary, format: String, dispatcher_path: String, verbose: bool) -> void:

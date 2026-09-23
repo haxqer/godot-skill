@@ -3,6 +3,7 @@ extends RefCounted
 
 var utils_script = preload("../core/utils.gd")
 var codec_script = preload("../core/variant_codec.gd")
+var node_config_script = preload("../core/node_config_rules.gd")
 
 func execute(params: Dictionary) -> void:
     var scene_path := _normalize_res_path(params.get("scene_path", ""))
@@ -60,7 +61,7 @@ func execute(params: Dictionary) -> void:
 
     var base_state := state.get_base_scene_state()
     var uid := ResourceLoader.get_resource_uid(scene_path)
-    print(JSON.stringify({
+    var payload := {
         "scene_path": scene_path,
         "uid": ResourceUID.id_to_text(uid) if uid != ResourceUID.INVALID_ID else "",
         "base_scene_path": base_state.get_path() if base_state else "",
@@ -69,7 +70,42 @@ func execute(params: Dictionary) -> void:
         "dependencies": Array(ResourceLoader.get_dependencies(scene_path)),
         "nodes": nodes,
         "connections": connections
-    }))
+    }
+    if bool(params.get("config_warnings", false)):
+        _add_config_warnings(payload, packed_scene as PackedScene, scene_path)
+    print(JSON.stringify(payload))
+
+func _add_config_warnings(payload: Dictionary, packed_scene: PackedScene, scene_path: String) -> void:
+    # The only part of inspect_scene that needs a live node: configuration
+    # warnings are rules over the instantiated tree (the engine registers a
+    # body's shape owners when the shape node is parented), so this instantiates
+    # the scene, which runs its root script's _init() and stored-property
+    # setters exactly as check_project's instantiate pass does.
+    var instance: Node = packed_scene.instantiate()
+    if instance == null:
+        utils_script.log_error(
+            "config_warnings needs an instantiable scene, and %s returned null from instantiate() " % scene_path
+            + "(see the \"Invalid scene:\" ERROR above). Fix the hierarchy first, or drop config_warnings."
+        )
+        return
+    var findings: Array = node_config_script.collect(instance, {
+        "scene": scene_path,
+        "local": node_config_script.scene_scope(packed_scene),
+        "hints": true,
+        "scene_hints": true
+    })
+    instance.free()
+    var warnings := 0
+    var hints := 0
+    for finding in findings:
+        var entry: Dictionary = finding
+        if str(entry["severity"]) == "warning":
+            warnings += 1
+        else:
+            hints += 1
+    payload["config_warnings"] = findings
+    payload["config_warning_count"] = warnings
+    payload["config_hint_count"] = hints
 
 func _normalize_res_path(path_value: Variant) -> String:
     var path := str(path_value).strip_edges().replace("\\", "/")

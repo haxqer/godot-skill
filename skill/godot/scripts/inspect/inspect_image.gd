@@ -11,8 +11,8 @@ extends RefCounted
 # living outside the project (absolute paths) work too.
 #
 # Describe results are read through _field() (and probed with `has(&"key")`)
-# rather than `.get("literal")` because the dispatcher derives this op's allowed
-# parameter list from exactly those literals — reading output keys that way
+# rather than a quoted-literal `get`/`has` call because the dispatcher derives this
+# op's allowed parameter list from exactly those literals (comments included) — reading output keys that way
 # would turn every one of them into a silently accepted parameter.
 
 var utils_script = preload("../core/utils.gd")
@@ -108,7 +108,7 @@ func execute(params: Dictionary) -> void:
             payload["frame_size"] = null
         payload["images"] = entries
         var frame_results: Array = []
-        if expect.has("frames_consistent"):
+        if expect.has(&"frames_consistent"):
             var wanted := bool(expect["frames_consistent"])
             var passed := consistent == wanted
             frame_results.append({"check": "frames_consistent", "expected": wanted, "actual": consistent, "passed": passed})

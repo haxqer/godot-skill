@@ -64,11 +64,17 @@ func load_game(slot: int = 0) -> Dictionary:
 	var text: String = file.get_as_text()
 	file.close()
 
-	# JSON.parse_string returns Variant. `var x := JSON.parse_string(t)` is a
-	# parse error in a stock project — always annotate it as Variant first.
-	var parsed: Variant = JSON.parse_string(text)
+	# JSON.new().parse() reports a bad file through its return value, where the
+	# JSON.parse_string() shortcut also prints an engine error of its own — a
+	# corrupt slot should cost the player one clear message, not two. `data` is
+	# Variant: `var x := json.data` is a parse error in a stock project, so
+	# annotate it.
+	var json: JSON = JSON.new()
+	var parse_error: Error = json.parse(text)
+	var parsed: Variant = json.data if parse_error == OK else null
 	if not (parsed is Dictionary):
-		_fail("%s is not a JSON object — delete the slot or restore a backup" % save_path(slot))
+		var detail: String = "" if parse_error == OK else " (line %d: %s)" % [json.get_error_line(), json.get_error_message()]
+		_fail("%s is not a JSON object%s — delete the slot or restore a backup" % [save_path(slot), detail])
 		return {}
 
 	var payload: Dictionary = parsed

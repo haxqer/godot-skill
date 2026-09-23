@@ -354,6 +354,9 @@ func _load_texture(raw_path: String) -> Texture2D:
     if image == null or image.is_empty():
         utils_script.log_error("Failed to load image data for texture: " + texture_path)
         return null
+    # Works today, breaks tomorrow: the saved .tres points at the .png by path,
+    # and a fresh process has no loader for a .png that was never imported.
+    utils_script.log_info("[WARN] %s has no .import sidecar yet, so it was read as a raw image. The file this operation saves references it by path, and nothing can load that reference until the project is imported. Run: godot --headless --path <project> --import" % texture_path)
     var image_texture := ImageTexture.create_from_image(image)
     image_texture.take_over_path(texture_path)
     return image_texture

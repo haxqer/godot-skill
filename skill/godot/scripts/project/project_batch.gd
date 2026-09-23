@@ -218,7 +218,13 @@ func _set_layer_name(action: Dictionary) -> bool:
     var layer_type := str(action.get("layer_type", ""))
     var layer := int(action.get("layer", 0))
     if not LAYER_TYPES.has(layer_type) or layer < 1 or layer > 32:
-        utils_script.log_error("set_layer_name requires a supported layer_type and layer from 1 to 32")
+        utils_script.log_error("set_layer_name requires layer_type (one of: %s) and layer from 1 to 32" % ", ".join(LAYER_TYPES.keys()))
+        return false
+    # Clearing is explicit ("layer_name": ""). A missing key used to clear the name
+    # and report success, which is what {"name": "world"} — the key other actions
+    # use — silently did.
+    if not action.has("layer_name"):
+        utils_script.log_error("set_layer_name requires layer_name (the layer's new name; pass \"\" to clear it)")
         return false
     var key := "layer_names/%s/layer_%d" % [LAYER_TYPES[layer_type], layer]
     var layer_name := str(action.get("layer_name", ""))

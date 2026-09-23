@@ -801,7 +801,12 @@ def test_instanced_subscenes_resolve_in_their_own_scene() -> None:
 
 def test_bundled_templates_attach_cleanly() -> None:
     """Every templates/gdscript file that uses `$`/`%`, attached to the scene its
-    own header documents, plus a level that instances three of them."""
+    own header documents, plus a level that instances three of them.
+
+    The InputMap comes from each template's own header (`Input actions required:
+    move_left, move_right, jump. Create them with: project_batch …`), so the
+    project is set up the way the template tells its caller to set it up — which
+    is what makes the `input_action` / `group_ref` checks meaningful here."""
     with fixture_project() as project:
         source = REPO_ROOT / "skill/godot/templates/gdscript"
         for name in TEMPLATE_SCENES:
@@ -809,6 +814,7 @@ def test_bundled_templates_attach_cleanly() -> None:
         for name, text in TEMPLATE_SCENES.items():
             (project / "scenes" / f"{name}.tscn").write_text(text, encoding="utf-8")
         (project / "scenes/template_level.tscn").write_text(TEMPLATE_LEVEL, encoding="utf-8")
+        declare_template_inputs(project)
         report, code = lint(project)
         offenders = [d for d in report["diagnostics"]
                      if d["category"] in ("node_ref", "unique_name")]
@@ -902,6 +908,20 @@ class fixture_project:
 
     def __exit__(self, *_: object) -> None:
         shutil.rmtree(self.root, ignore_errors=True)
+
+
+def declare_template_inputs(project: Path) -> None:
+    """Register what the templates' own headers tell the caller to register."""
+    actions = ["interact", "jump", "look_down", "look_left", "look_right", "look_up",
+               "move_back", "move_down", "move_forward", "move_left", "move_right",
+               "move_up", "shoot", "sprint"]
+    settings = project / "project.godot"
+    settings.write_text(
+        settings.read_text(encoding="utf-8")
+        + "\n[input]\n\n"
+        + "".join('%s={\n"deadzone": 0.5,\n"events": []\n}\n' % name for name in actions)
+        + '\n[global_group]\n\nplayer="the player body"\n',
+        encoding="utf-8")
 
 
 def broken_project(project: Path) -> None:

@@ -269,6 +269,26 @@ def test_broken_shader_fails_validation() -> None:
     assert shader_errors[0]["line"] == 4, shader_errors[0]
 
 
+def test_broken_shader_fails_check_project_itself() -> None:
+    """The op used to count a shader that does not compile as ok and exit 0 —
+    only a caller that parsed stderr afterwards ever found out. At draw time the
+    engine silently falls back to the default material, so nothing else does."""
+    if not godot_available():
+        print("SKIP test_broken_shader_fails_check_project_itself (no godot)")
+        return
+    project = shader_project(BROKEN_SHADER)
+    (project / "shaders/fine.gdshader").write_text(VALID_SHADER, encoding="utf-8")
+    result = dispatch(project, "check_project", {})
+    payload = json.loads(result.stdout.strip().splitlines()[-1])
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert payload["failed_count"] == 1, payload["failed"]
+    failure = payload["failed"][0]
+    # Two shaders, one broken: the failure names the right one (the in-process
+    # capture does not depend on how the caller interleaves stdout and stderr).
+    assert failure["path"] == "res://shaders/effect.gdshader" and failure["kind"] == "shader", failure
+    assert "shader compile error at line 4" in failure["reason"], failure
+
+
 def test_valid_shader_passes_validation() -> None:
     if not godot_available():
         print("SKIP test_valid_shader_passes_validation (no godot)")
@@ -451,6 +471,311 @@ def test_healthy_project_passes_with_instantiate_on() -> None:
     report = validate(FIXTURE_ROOT)
     assert report["ok"] is True, report
     assert report["static"]["scenes_instantiated"] > 0, report["static"]
+
+
+def test_parameter_that_belongs_to_another_operation_is_rejected() -> None:
+    """The derived key set is a union over everything an operation preloads, so
+    configure_node accepted attach_script's "script_properties", ignored it, and
+    reported the scene as saved. The curated catalog knows who owns a key."""
+    if not godot_available():
+        print("SKIP test_parameter_that_belongs_to_another_operation_is_rejected (no godot)")
+        return
+    project = fixture_copy()
+    scene = project / "scenes/existing_ui.tscn"
+    before = scene.read_bytes()
+
+    in_action = dispatch(project, "scene_batch", {"scene_path": "scenes/existing_ui.tscn", "actions": [
+        {"type": "configure_node", "node_path": "root", "script_properties": {"speed": 3}}]})
+    assert in_action.returncode == 1, in_action.stdout + in_action.stderr
+    assert 'Misplaced parameter for scene_batch action "configure_node": actions[0].script_properties' in in_action.stderr
+    assert "attach_script" in in_action.stderr and "properties" in in_action.stderr, in_action.stderr
+
+    standalone = dispatch(project, "configure_node", {
+        "scene_path": "scenes/existing_ui.tscn", "node_path": "root", "script_properties": {"speed": 3}})
+    assert standalone.returncode == 1 and "Misplaced parameter for configure_node" in standalone.stderr, standalone.stderr
+
+    hoisted = dispatch(project, "scene_batch", {"scene_path": "scenes/existing_ui.tscn", "node_path": "root", "actions": []})
+    assert hoisted.returncode == 1 and "Misplaced parameter for scene_batch: node_path" in hoisted.stderr, hoisted.stderr
+    assert scene.read_bytes() == before, "a rejected call must not touch the scene"
+
+    # The batch-owned keys repeated inside an action stay harmless, a key no
+    # schema documents is left to the derived check, and the escape hatch works.
+    tolerated = dispatch(project, "scene_batch", {"scene_path": "scenes/existing_ui.tscn", "actions": [
+        {"type": "configure_node", "scene_path": "scenes/existing_ui.tscn", "node_path": "root", "metadata": {"probe": 1}}]})
+    assert tolerated.returncode == 0, tolerated.stdout + tolerated.stderr
+    skipped = dispatch(project, "configure_node", {
+        "scene_path": "scenes/existing_ui.tscn", "node_path": "root", "script_properties": {}}, "--skip-param-check")
+    assert skipped.returncode == 0, skipped.stdout + skipped.stderr
+
+
+def test_indexed_edit_of_an_external_resource_is_saved() -> None:
+    """"material:..." on a node whose material is its own .tres edits that file's
+    resource. Saving only the scene used to drop the edit and report success; a
+    path into an imported file can never be saved, so it is refused."""
+    if not godot_available():
+        print("SKIP test_indexed_edit_of_an_external_resource_is_saved (no godot)")
+        return
+    project = fixture_copy()
+    made = dispatch(project, "resource_batch", {
+        "resource_path": "materials/shared.tres", "create_if_missing": True, "resource_type": "CanvasItemMaterial",
+        "actions": [{"type": "set_properties", "properties": {"blend_mode": 0}}]})
+    assert made.returncode == 0, made.stdout + made.stderr
+    built = dispatch(project, "scene_batch", {
+        "scene_path": "scenes/shared_probe.tscn", "create_if_missing": True, "root_node_type": "Node2D",
+        "actions": [{"type": "add_node", "node_type": "Sprite2D", "node_name": "Sprite",
+                     "properties": {"material": {"__resource": "res://materials/shared.tres"}}}]})
+    assert built.returncode == 0, built.stdout + built.stderr
+
+    edited = dispatch(project, "configure_node", {
+        "scene_path": "scenes/shared_probe.tscn", "node_path": "root/Sprite",
+        "indexed_properties": {"material:blend_mode": 1}})
+    assert edited.returncode == 0, edited.stdout + edited.stderr
+    assert "Also saved res://materials/shared.tres" in edited.stdout, edited.stdout
+    assert "blend_mode = 1" in (project / "materials/shared.tres").read_text(encoding="utf-8")
+
+    # The fixture's theme texture is absent, so point at an imported-style file instead.
+    (project / "art").mkdir(exist_ok=True)
+    (project / "art/pixel.svg").write_text(
+        '<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><rect width="4" height="4" fill="#f00"/></svg>',
+        encoding="utf-8")
+    imported = subprocess.run([GODOT_BIN, "--headless", "--path", str(project), "--import"],
+                              capture_output=True, text=True, check=False, stdin=subprocess.DEVNULL)
+    assert imported.returncode == 0, imported.stdout + imported.stderr
+    textured = dispatch(project, "configure_node", {
+        "scene_path": "scenes/shared_probe.tscn", "node_path": "root/Sprite",
+        "properties": {"texture": {"__resource": "res://art/pixel.svg"}}})
+    assert textured.returncode == 0, textured.stdout + textured.stderr
+    refused = dispatch(project, "configure_node", {
+        "scene_path": "scenes/shared_probe.tscn", "node_path": "root/Sprite",
+        "indexed_properties": {"texture:resource_name": "renamed"}})
+    assert refused.returncode == 1 and "cannot be saved" in refused.stderr, refused.stdout + refused.stderr
+
+
+def test_indexed_path_that_resolves_nowhere_is_rejected() -> None:
+    """Object.set_indexed() says nothing when a path leads nowhere, so
+    {"content_margin/left": 12} on a StyleBoxFlat and {"offset/x": 9} on a
+    Sprite2D were accepted, changed nothing, and were reported as applied."""
+    if not godot_available():
+        print("SKIP test_indexed_path_that_resolves_nowhere_is_rejected (no godot)")
+        return
+    project = fixture_copy()
+
+    def style(properties: dict) -> subprocess.CompletedProcess[str]:
+        return dispatch(project, "resource_batch", {
+            "resource_path": "theme/probe_style.tres", "create_if_missing": True, "resource_type": "StyleBoxFlat",
+            "actions": [{"type": "set_indexed_properties", "properties": properties}]})
+
+    slashed = style({"content_margin/left": 12.0})
+    assert slashed.returncode == 1, slashed.stdout + slashed.stderr
+    assert 'did you mean "content_margin_left"' in slashed.stderr, slashed.stderr
+    assert not (project / "theme/probe_style.tres").exists(), "a rejected batch must not write the resource"
+
+    member = style({"shadow_offset:w": 4.0})
+    assert member.returncode == 1 and '"w" is not a member of Vector2' in member.stderr, member.stderr
+
+    built = dispatch(project, "scene_batch", {
+        "scene_path": "scenes/indexed_probe.tscn", "create_if_missing": True, "root_node_type": "Node2D",
+        "actions": [{"type": "add_node", "node_type": "Sprite2D", "node_name": "Sprite"}]})
+    assert built.returncode == 0, built.stdout + built.stderr
+    wrong_separator = dispatch(project, "configure_node", {
+        "scene_path": "scenes/indexed_probe.tscn", "node_path": "root/Sprite", "indexed_properties": {"offset/x": 9.0}})
+    assert wrong_separator.returncode == 1 and 'did you mean "offset:x"' in wrong_separator.stderr, wrong_separator.stderr
+    through_null = dispatch(project, "configure_node", {
+        "scene_path": "scenes/indexed_probe.tscn", "node_path": "root/Sprite",
+        "indexed_properties": {"material:blend_mode": 1}})
+    assert through_null.returncode == 1 and "is null" in through_null.stderr, through_null.stderr
+
+    good = style({"shadow_offset:x": 4.0})
+    assert good.returncode == 0, good.stdout + good.stderr
+    assert "shadow_offset = Vector2(4, 0)" in (project / "theme/probe_style.tres").read_text(encoding="utf-8")
+    applied = dispatch(project, "configure_node", {
+        "scene_path": "scenes/indexed_probe.tscn", "node_path": "root/Sprite", "indexed_properties": {"offset:x": 9.0}})
+    assert applied.returncode == 0, applied.stdout + applied.stderr
+    assert "offset = Vector2(9, 0)" in (project / "scenes/indexed_probe.tscn").read_text(encoding="utf-8")
+
+
+def test_create_scene_does_not_overwrite_silently() -> None:
+    """Re-running create_scene on a scene that already held work replaced it with
+    a bare root and logged "created successfully"."""
+    if not godot_available():
+        print("SKIP test_create_scene_does_not_overwrite_silently (no godot)")
+        return
+    project = fixture_copy()
+    scene = project / "scenes/existing_ui.tscn"
+    before = scene.read_bytes()
+    refused = dispatch(project, "create_scene", {"scene_path": "scenes/existing_ui.tscn", "root_node_type": "Node2D"})
+    assert refused.returncode == 1 and "already exists" in refused.stderr and "overwrite" in refused.stderr, refused.stderr
+    assert scene.read_bytes() == before
+
+    replaced = dispatch(project, "create_scene", {
+        "scene_path": "scenes/existing_ui.tscn", "root_node_type": "Node2D", "overwrite": True})
+    assert replaced.returncode == 0, replaced.stdout + replaced.stderr
+    assert 'type="Node2D"' in scene.read_text(encoding="utf-8")
+
+    fresh = dispatch(project, "create_scene", {"scene_path": "scenes/brand_new.tscn", "root_node_type": "Node3D"})
+    assert fresh.returncode == 0 and (project / "scenes/brand_new.tscn").exists(), fresh.stdout + fresh.stderr
+
+
+def test_gltf_export_of_a_scene_without_meshes_fails() -> None:
+    """glTF carries 3D geometry only. Exporting a 2D scene exited 0 and wrote a
+    mesh-less file with an empty buffer - which breaks every later --import when
+    it lands inside res://."""
+    if not godot_available():
+        print("SKIP test_gltf_export_of_a_scene_without_meshes_fails (no godot)")
+        return
+    project = fixture_copy()
+    empty = dispatch(project, "gltf_export", {"scene_path": "scenes/existing_ui.tscn", "out": "export/ui.glb"})
+    assert empty.returncode == 1 and "no 3D meshes" in empty.stderr, empty.stdout + empty.stderr
+    assert not (project / "export/ui.glb").exists(), "nothing may be written for an empty export"
+
+    built = dispatch(project, "scene_batch", {
+        "scene_path": "scenes/crate.tscn", "create_if_missing": True, "root_node_type": "Node3D",
+        "actions": [{"type": "add_node", "node_type": "MeshInstance3D", "node_name": "Box",
+                     "properties": {"mesh": {"__resource_type": "BoxMesh"}}}]})
+    assert built.returncode == 0, built.stdout + built.stderr
+    exported = dispatch(project, "gltf_export", {"scene_path": "scenes/crate.tscn", "out": "export/crate.glb"})
+    assert exported.returncode == 0, exported.stdout + exported.stderr
+    payload = json.loads(exported.stdout.strip().splitlines()[-1])
+    assert payload["mesh_count"] == 1 and (project / "export/crate.glb").stat().st_size > 500, payload
+
+
+def test_inline_resource_property_outside_properties_is_rejected() -> None:
+    """{"__resource_type": "RectangleShape2D", "size": ...} used to build a
+    default-sized shape, save the scene and report success."""
+    if not godot_available():
+        print("SKIP test_inline_resource_property_outside_properties_is_rejected (no godot)")
+        return
+    project = fixture_copy()
+    size = {"__type": "Vector2", "x": 64, "y": 8}
+
+    def batch(shape: dict) -> subprocess.CompletedProcess[str]:
+        return dispatch(project, "scene_batch", {
+            "scene_path": "scenes/codec_probe.tscn", "create_if_missing": True, "root_node_type": "StaticBody2D",
+            "actions": [{"type": "add_node", "node_type": "CollisionShape2D", "node_name": "Shape",
+                         "properties": {"shape": shape}}]})
+
+    stray = batch({"__resource_type": "RectangleShape2D", "size": size})
+    assert stray.returncode == 1, stray.stdout + stray.stderr
+    assert "does not read: size" in stray.stderr and '"properties"' in stray.stderr, stray.stderr
+    assert not (project / "scenes/codec_probe.tscn").exists(), "a rejected batch must not write the scene"
+
+    nested = batch({"__resource_type": "RectangleShape2D", "properties": {"size": size}})
+    assert nested.returncode == 0, nested.stdout + nested.stderr
+    assert "Vector2(64, 8)" in (project / "scenes/codec_probe.tscn").read_text(encoding="utf-8")
+
+
+def test_set_layer_name_without_layer_name_is_rejected() -> None:
+    """A missing layer_name used to clear the layer and report success, which is
+    what {"name": "world"} - the key other project_batch actions use - did."""
+    if not godot_available():
+        print("SKIP test_set_layer_name_without_layer_name_is_rejected (no godot)")
+        return
+    project = fixture_copy()
+    action = {"type": "set_layer_name", "layer_type": "2d_physics", "layer": 3}
+
+    # "name" is set_setting's key: the dispatcher's misplaced-key check names the right one.
+    wrong_key = dispatch(project, "project_batch", {"actions": [{**action, "name": "pickups"}]})
+    assert wrong_key.returncode == 1, wrong_key.stdout + wrong_key.stderr
+    assert "did you mean layer_name" in wrong_key.stderr, wrong_key.stderr
+    assert "pickups" not in (project / "project.godot").read_text(encoding="utf-8")
+
+    # No name at all: the operation itself refuses rather than clearing the layer.
+    missing = dispatch(project, "project_batch", {"actions": [action]})
+    assert missing.returncode == 1 and "requires layer_name" in missing.stderr, missing.stderr
+
+    wrong_type = dispatch(project, "project_batch", {"actions": [{**action, "layer_type": "physics2d", "layer_name": "pickups"}]})
+    assert wrong_type.returncode == 1 and "2d_physics" in wrong_type.stderr, wrong_type.stderr
+
+    named = dispatch(project, "project_batch", {"actions": [{**action, "layer_name": "pickups"}]})
+    assert named.returncode == 0, named.stdout + named.stderr
+    assert 'layer_3="pickups"' in (project / "project.godot").read_text(encoding="utf-8")
+
+    cleared = dispatch(project, "project_batch", {"actions": [{**action, "layer_name": ""}]})
+    assert cleared.returncode == 0, cleared.stdout + cleared.stderr
+    assert "pickups" not in (project / "project.godot").read_text(encoding="utf-8")
+
+
+def test_unknown_scenario_key_is_named() -> None:
+    """{"scene": ...} instead of {"scene_path": ...} used to surface as a bare
+    "Failed to load scene: " with no hint at the misspelled key."""
+    if not godot_available():
+        print("SKIP test_unknown_scenario_key_is_named (no godot)")
+        return
+    project = fixture_copy()
+
+    def run(scenario: dict) -> dict:
+        path = project.parent / "scenario.json"
+        path.write_text(json.dumps(scenario), encoding="utf-8")
+        result = subprocess.run(
+            [sys.executable, str(SCRIPTS_ROOT / "debug/run_scenario.py"), str(project), str(path)],
+            capture_output=True, text=True, check=False, stdin=subprocess.DEVNULL)
+        return json.loads(result.stdout)
+
+    misspelled = run({"scene": "res://scenes/existing_ui.tscn", "steps": []})
+    assert misspelled["ok"] is False, misspelled
+    errors = " ".join(misspelled["errors"])
+    assert "Unknown scenario key: scene" in errors and "scene_path is required" in errors, errors
+
+    annotated = run({"name": "titled", "_note": "free-form", "scene_path": "res://scenes/existing_ui.tscn", "steps": []})
+    assert annotated["ok"] is True, annotated
+
+
+def import_project(project: Path) -> None:
+    result = subprocess.run([GODOT_BIN, "--headless", "--path", str(project), "--import"],
+                            capture_output=True, text=True, check=False, stdin=subprocess.DEVNULL, timeout=300)
+    assert result.returncode == 0, result.stderr[-2000:]
+
+
+def audit_entry(project: Path, source: str) -> tuple[dict, dict]:
+    result = dispatch(project, "audit_imports", {})
+    payload = json.loads(result.stdout[result.stdout.index("{"):])
+    entry = next(e for e in payload["entries"] if e["source_path"] == source)
+    return payload, entry
+
+
+def test_import_audit_judges_staleness_by_content_not_timestamps() -> None:
+    """`audit_imports` (and so `import_project.py`, which exits 1 on its verdict)
+    called an asset stale whenever the source file was newer than its `.import`
+    sidecar. Regenerating a PNG with identical bytes — re-running a `draw_image`
+    block, `cp` over a file, a fresh checkout — makes the source newer while a
+    re-import rightly changes nothing, so the project stayed "broken" until someone
+    touched the sidecar by hand. The editor decides by the recorded source md5;
+    so does the audit now. A real change without a re-import must still be stale."""
+    if not godot_available():
+        print("SKIP test_import_audit_judges_staleness_by_content_not_timestamps (no godot)")
+        return
+    project = fixture_copy()
+    art = project / "art"
+    art.mkdir()
+    png = art / "dot.png"
+    dispatch(project, "draw_image", {"output_path": "art/dot.png", "palette": {"#": "#ff0000"},
+                                     "rows": ["#.", ".#"]})
+    assert png.is_file(), "draw_image did not write the fixture asset"
+    import_project(project)
+    payload, entry = audit_entry(project, "res://art/dot.png")
+    assert entry["status"] == "ok", entry
+
+    # 1. Identical bytes, newer timestamp: nothing to re-import, so not stale.
+    sidecar = Path(str(png) + ".import")
+    stale_time = sidecar.stat().st_mtime + 2
+    os.utime(png, (stale_time, stale_time))
+    assert png.stat().st_mtime > sidecar.stat().st_mtime
+    payload, entry = audit_entry(project, "res://art/dot.png")
+    assert entry["status"] == "ok" and payload["ok"] is True, (
+        "an unchanged source that is merely newer than its sidecar was reported stale: "
+        f"{entry}")
+
+    # 2. Different bytes, no re-import: stale, and the message says what to run.
+    dispatch(project, "draw_image", {"output_path": "art/dot.png", "palette": {"#": "#00ff00"},
+                                     "rows": ["##", "##"]})
+    payload, entry = audit_entry(project, "res://art/dot.png")
+    assert entry["status"] == "stale" and payload["ok"] is False, entry
+    assert "md5" in entry["issues"][0] and "--import" in entry["issues"][0], entry["issues"]
+
+    # 3. Re-imported: current again, even though the sidecar's timestamp never moved.
+    import_project(project)
+    payload, entry = audit_entry(project, "res://art/dot.png")
+    assert entry["status"] == "ok" and payload["ok"] is True, entry
 
 
 def cleanup() -> None:

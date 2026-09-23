@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Tests for the run_tests.py GUT/GdUnit4 wrapper (detection + command shape)."""
+"""Tests for the run_tests.py wrapper: detection, command shape, exit codes.
+
+Covers all three frameworks the wrapper knows — the bundled `mini` one and the
+two addons (GUT, GdUnit4) — at the CLI level only. The behaviour of the mini
+runner itself lives in tests/test_mini_test.py.
+"""
 from __future__ import annotations
 
 import json
@@ -12,6 +17,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FIXTURE_ROOT = REPO_ROOT / "tests/fixtures/minimal_project"
 RUNNER = REPO_ROOT / "skill/godot/scripts/test/run_tests.py"
+MINI_RUNNER_GD = REPO_ROOT / "skill/godot/scripts/test/mini_test_runner.gd"
 
 
 def main() -> None:
@@ -20,6 +26,8 @@ def main() -> None:
     test_gdunit4_detection_and_command()
     test_gut_real_execution_path()
     test_empty_tests_dir_is_not_a_pass()
+    test_mini_detection_and_command()
+    test_addons_win_over_the_bundled_framework()
     print("All run_tests wrapper tests passed.")
 
 
@@ -28,6 +36,45 @@ def test_no_framework_detected() -> None:
         payload = run_wrapper(project, expected_returncode=1)
         assert payload["ok"] is False
         assert payload["framework"] == "none"
+        # The bundled framework needs no download, so "none" must name the fix.
+        assert "--init-mini" in payload["errors"][0]
+
+
+def test_mini_detection_and_command() -> None:
+    """--init-mini installs the bundled framework, and auto-detect picks it up."""
+    with fixture_project() as project:
+        created = run_wrapper(project, "--init-mini")
+        assert created["ok"] is True
+        assert created["framework"] == "mini"
+        assert (project / "tests/test_case.gd").is_file()
+
+        payload = run_wrapper(project, "--dry-run")
+        assert payload["ok"] is True
+        assert payload["framework"] == "mini"
+        assert payload["tests_dir"] == "res://tests"
+        assert payload["test_script_count"] == 1, "the base class is not a test script"
+        command = payload["command"]
+        assert str(MINI_RUNNER_GD) in command, command
+        # Absolute --script path (a relative one would resolve under res://),
+        # and the debugger pair that makes warnings and get_stack() work.
+        assert command[command.index("--script") + 1] == str(MINI_RUNNER_GD)
+        assert "--debug" in command and "--ignore-error-breaks" in command
+        assert json.loads(command[-1])["tests_dir"] == "tests"
+
+
+def test_addons_win_over_the_bundled_framework() -> None:
+    """Detection order is gut -> gdunit4 -> mini, and --framework overrides it."""
+    with fixture_project() as project:
+        run_wrapper(project, "--init-mini")
+        (project / "addons/gdUnit4/bin").mkdir(parents=True)
+        (project / "addons/gdUnit4/bin/GdUnitCmdTool.gd").write_text("extends SceneTree\n", encoding="utf-8")
+        assert run_wrapper(project, "--dry-run")["framework"] == "gdunit4"
+
+        (project / "addons/gut").mkdir(parents=True)
+        (project / "addons/gut/gut_cmdln.gd").write_text("extends SceneTree\n", encoding="utf-8")
+        assert run_wrapper(project, "--dry-run")["framework"] == "gut"
+
+        assert run_wrapper(project, "--dry-run", "--framework", "mini")["framework"] == "mini"
 
 
 def test_gut_detection_and_command() -> None:

@@ -107,6 +107,50 @@ func _validate_params(script_path: String, operation: String, params: Dictionary
             if entry is Dictionary:
                 ok = _reject_unknown_keys(entry, allowed, operation, "actions[%d]." % index) and ok
             index += 1
+    if not ok:
+        return false
+
+    # Second stage. The derived set is a union over everything the operation
+    # preloads, so it cannot tell that "script_properties" belongs to
+    # attach_script and means nothing to configure_node — the key was accepted,
+    # ignored, and the scene reported as saved. The curated catalog can: a key
+    # that this operation (or this action type) does not document, but another
+    # one does, is a misplaced key.
+    var catalog: Dictionary = utils_script.load_catalog(str(get_script().resource_path))
+    if catalog.is_empty():
+        return true
+    ok = _reject_misplaced_keys(params, catalog, operation, "", "")
+    if params.get("actions") is Array:
+        var action_index := 0
+        for entry in params["actions"]:
+            if entry is Dictionary:
+                ok = _reject_misplaced_keys(entry, catalog, operation, str(entry.get("type", "")), "actions[%d]." % action_index) and ok
+            action_index += 1
+    return ok
+
+func _reject_misplaced_keys(params: Dictionary, catalog: Dictionary, operation: String, action_type: String, prefix: String) -> bool:
+    var curated: Dictionary = utils_script.curated_keys(catalog, operation, action_type)
+    if curated.is_empty():
+        return true
+    var subject := operation if action_type.is_empty() else "%s action \"%s\"" % [operation, action_type]
+    var ok := true
+    for key in params.keys():
+        var name := str(key)
+        if curated.has(name) or name == "type":
+            continue
+        if not action_type.is_empty() and name in utils_script.BATCH_OWNED_KEYS:
+            continue
+        var owners: PackedStringArray = utils_script.documented_owners(catalog, name)
+        if owners.is_empty():
+            continue
+        ok = false
+        var message := "Misplaced parameter for %s: %s%s is not read by it (it belongs to: %s)" % [
+            subject, prefix, name, ", ".join(owners.slice(0, 6))]
+        var suggestions: PackedStringArray = utils_script.nearest_names(name, curated.keys())
+        if not suggestions.is_empty():
+            message += "; did you mean " + ", ".join(suggestions) + "?"
+        message += ". %s reads: %s. Run: help '{\"op\":\"%s\"}'" % [subject, ", ".join(curated.keys()), operation]
+        utils_script.log_error(message)
     return ok
 
 func _reject_unknown_keys(params: Dictionary, allowed: Dictionary, operation: String, prefix: String) -> bool:
@@ -219,6 +263,16 @@ func _script_path_for(operation: String) -> String:
             return local_dir.path_join("../inspect/inspect_tilemap.gd")
         "inspect_image":
             return local_dir.path_join("../inspect/inspect_image.gd")
+        "draw_image":
+            return local_dir.path_join("../assets/draw_image.gd")
+        "process_image":
+            return local_dir.path_join("../assets/process_image.gd")
+        "run_gdscript":
+            return local_dir.path_join("../utils/run_gdscript.gd")
+        "inspect_audio":
+            return local_dir.path_join("../inspect/inspect_audio.gd")
+        "add_export_preset":
+            return local_dir.path_join("../export/add_export_preset.gd")
         "help":
             return local_dir.path_join("../core/help.gd")
         _:

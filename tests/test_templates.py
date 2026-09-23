@@ -43,6 +43,7 @@ AUTOLOADS = {
     "SaveManager": "save_manager.gd",
     "SceneTransition": "scene_transition.gd",
     "AudioManager": "audio_manager.gd",
+    "Settings": "settings.gd",
 }
 
 # audio_manager.gd warns (correctly) when the buses it wants are missing, so the
@@ -175,7 +176,10 @@ def test_playbook_internal_links_resolve() -> None:
 def test_playbook_routing_table_covers_every_playbook() -> None:
     text = PLAYBOOKS.read_text(encoding="utf-8")
     headings = re.findall(r"^## (\d+)\. ", text, re.M)
-    assert len(headings) == 12, headings
+    # Numbered, in order, with no gaps — a playbook added between the WP markers
+    # must still be reachable by its number from the routing table.
+    assert len(headings) >= 12, headings
+    assert [int(number) for number in headings] == list(range(1, len(headings) + 1)), headings
     routing = text.split("## Driving Input In A Scenario")[0]
     for number in headings:
         assert f"[{number}." in routing, f"playbook {number} is missing from the routing table"

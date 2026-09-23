@@ -61,6 +61,15 @@ func execute(params: Dictionary) -> void:
         utils_script.log_error("gltf_export failed to read scene: " + error_string(append_error))
         root.free()
         return
+    # glTF carries 3D geometry only. A 2D scene used to "export" fine: exit 0, a
+    # 356-byte file with no meshes and an empty buffer — which then breaks every
+    # later --import when it sits inside res://.
+    var mesh_count: int = state.get_meshes().size()
+    var exported_node_count: int = state.get_nodes().size()
+    if mesh_count == 0:
+        utils_script.log_error("gltf_export: %s (node %s) contains no 3D meshes, so there is nothing to export — glTF carries MeshInstance3D/CSG/GridMap geometry, not 2D nodes. Nothing was written" % [scene_path, node_path])
+        root.free()
+        return
     var write_error := document.write_to_filesystem(state, absolute_out)
     root.free()
     if write_error != OK:
@@ -71,7 +80,9 @@ func execute(params: Dictionary) -> void:
         "ok": true,
         "scene_path": scene_path,
         "node_path": node_path,
-        "out": absolute_out
+        "out": absolute_out,
+        "mesh_count": mesh_count,
+        "node_count": exported_node_count
     }))
 
 func _ensure_directory_for_absolute(absolute_path: String) -> bool:

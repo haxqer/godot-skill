@@ -410,6 +410,42 @@ def cleanup() -> None:
         shutil.rmtree(TEMP_ROOTS.pop(), ignore_errors=True)
 
 
+def test_a_script_error_during_the_scenario_fails_it() -> None:
+    """A scene whose script errors at runtime used to pass any scenario whose
+    assertions looked elsewhere: the log was never read. It is parsed now, an
+    error-level line fails the run, and the two ways to say "that error is the
+    point" both work."""
+    root = workspace()
+    project = root / "project"
+    (project / "scripts/ready_bug.gd").write_text(
+        "extends Control\n\nfunc _ready() -> void:\n\tvar label: Label = get_node_or_null(\"Missing\") as Label\n"
+        "\tlabel.text = \"boom\"\n", encoding="utf-8")
+    (project / "scenes/ready_bug.tscn").write_text(
+        '[gd_scene load_steps=2 format=3]\n\n[ext_resource type="Script" path="res://scripts/ready_bug.gd" id="1"]\n\n'
+        '[node name="Bug" type="Control"]\nscript = ExtResource("1")\n', encoding="utf-8")
+    base = {"scene_path": "scenes/ready_bug.tscn", "steps": [{"type": "wait_frames", "frames": 3}]}
+
+    result, payload = run_case(root, base)
+    assert result.returncode == 1 and payload["ok"] is False, payload
+    assert payload["counts"]["errors"] == 1, payload["counts"]
+    assert any("Log error during the scenario" in error and "ready_bug.gd:5" in error for error in payload["errors"]), payload["errors"]
+    assert payload["diagnostics"][0]["file"] == "res://scripts/ready_bug.gd", payload["diagnostics"][0]
+
+    result, payload = run_case(root, dict(base, log_errors="allow"))
+    assert result.returncode == 0 and payload["ok"] is True, payload
+    assert payload["counts"]["errors"] == 1, "allowed errors are still reported"
+
+    # An error the scenario requires is the point of the scenario, not a failure.
+    result, payload = run_case(root, dict(base, log_assertions=[{"regex": "null instance", "min_count": 1}]))
+    assert result.returncode == 0 and payload["ok"] is True, payload
+
+    result, payload = run_case(root, dict(base, log_errors="ignore"))
+    assert payload["ok"] is False and any("log_errors must be" in error for error in payload["errors"]), payload["errors"]
+
+    clean, clean_payload = run_case(root, {"scene_path": "scenes/existing_ui.tscn", "steps": [{"type": "wait_frames", "frames": 2}]})
+    assert clean.returncode == 0 and clean_payload["counts"]["errors"] == 0, clean_payload
+
+
 def main() -> None:
     tests = [value for name, value in sorted(globals().items()) if name.startswith("test_") and callable(value)]
     try:

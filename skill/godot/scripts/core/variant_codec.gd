@@ -3,6 +3,14 @@ extends RefCounted
 
 var utils_script = preload("./utils.gd")
 
+# Saved resource files an indexed write reached into, by path. Editing
+# "material:shader_parameter/tint" on a node whose material is
+# res://materials/flash.tres changes that *file's* resource, not the scene — and
+# saving only the scene used to drop the edit while reporting success. Whoever
+# saves (scene_editor, resource_batch) saves these too, which is what the editor
+# does when a scene that edited an external resource is saved.
+var touched_external_resources: Dictionary = {}
+
 func decode(value: Variant, context: String = "value") -> Variant:
     match typeof(value):
         TYPE_DICTIONARY:
@@ -177,8 +185,24 @@ func apply_properties(target: Object, raw_properties: Variant, context: String =
         if decoded_value == null and raw_value != null:
             return false
         if use_indexed:
-            target.set_indexed(NodePath(property_name), decoded_value)
+            var indexed_checked := _coerce_color_string(_indexed_property_info(target, property_name), decoded_value, value_context)
+            if not bool(indexed_checked[&"ok"]):
+                return false
+            # Object.set_indexed() reports nothing when the path resolves nowhere:
+            # {"content_margin/left": 12} on a StyleBoxFlat and {"offset/x": 9} on a
+            # Sprite2D both "succeeded" and wrote nothing. Walk the path first.
+            var path_problem := _indexed_path_problem(target, property_name)
+            if not path_problem.is_empty():
+                utils_script.log_error("%s: %s" % [value_context, path_problem])
+                return false
+            if not _note_external_owner(target, property_name, value_context):
+                return false
+            target.set_indexed(NodePath(property_name), indexed_checked[&"value"])
             continue
+        var color_checked := _coerce_color_string(info, decoded_value, value_context)
+        if not bool(color_checked[&"ok"]):
+            return false
+        decoded_value = color_checked[&"value"]
         # Typed containers and mistyped script variables are dropped silently by
         # Object.set(), which saves the declared default instead of the value the
         # caller asked for. Convert what is convertible, refuse the rest loudly.
@@ -232,6 +256,114 @@ func script_property_names(target: Object) -> PackedStringArray:
         if not property_name.is_empty():
             names.append(property_name)
     return names
+
+func _indexed_path_problem(target: Object, property_path: String) -> String:
+    # "" when every hop of "a:b:c" exists. ":" separates sub-paths; a "/" inside a
+    # hop is part of a property NAME ("shader_parameter/tint",
+    # "theme_override_colors/font_color"), never a separator.
+    var parts := property_path.split(":")
+    var current: Variant = target
+    for index in range(parts.size()):
+        var part := parts[index]
+        if current == null:
+            return "\"%s\" is null, so \"%s\" has nothing to land on — assign it first" % [":".join(parts.slice(0, index)), property_path]
+        if current is Object:
+            var holder := current as Object
+            if _property_info(holder, part).is_empty():
+                return "%s has no property \"%s\"%s" % [_object_label(holder), part, _indexed_hint(holder, part)]
+            if index < parts.size() - 1:
+                current = holder.get(part)
+            continue
+        # Inside a value type (Vector2, Color, Transform2D, ...): the rest of the
+        # path names members, and a member that exists is never null.
+        var probe := NodePath(":".join(parts.slice(0, index + 1)))
+        if target.get_indexed(probe) == null:
+            return "\"%s\" is not a member of %s (\"%s\")" % [part, type_string(typeof(current)), ":".join(parts.slice(0, index))]
+        current = target.get_indexed(probe)
+    return ""
+
+func _indexed_hint(holder: Object, part: String) -> String:
+    # The two spellings people reach for: "offset/x" for "offset:x", and
+    # "content_margin/left" for the plain property "content_margin_left".
+    var slash := part.find("/")
+    if slash > 0:
+        var head := part.substr(0, slash)
+        var tail := part.substr(slash + 1)
+        if not _property_info(holder, head + "_" + tail).is_empty():
+            return " (did you mean \"%s_%s\"? it is a plain property)" % [head, tail]
+        if not _property_info(holder, head).is_empty():
+            return " (did you mean \"%s:%s\"? sub-paths use ':', not '/')" % [head, tail]
+    var candidates: Array = []
+    for entry in holder.get_property_list():
+        var info := entry as Dictionary
+        if int(info[&"usage"]) & (PROPERTY_USAGE_CATEGORY | PROPERTY_USAGE_GROUP | PROPERTY_USAGE_SUBGROUP) == 0:
+            candidates.append(str(info[&"name"]))
+    var suggestions := utils_script.nearest_names(part, candidates)
+    if suggestions.is_empty():
+        return ""
+    return " (did you mean " + ", ".join(suggestions) + "?)"
+
+func _note_external_owner(target: Object, property_path: String, context: String) -> bool:
+    # Walk every object the path passes through (never the final value).
+    var parts := property_path.split(":")
+    var current: Variant = target
+    for index in range(parts.size() - 1):
+        if not (current is Object):
+            return true
+        current = (current as Object).get(parts[index])
+        if not (current is Resource):
+            continue
+        var owner_path := str((current as Resource).resource_path)
+        if owner_path.is_empty() or owner_path.contains("::"):
+            continue  # built into the file being saved: it travels with it
+        var extension := owner_path.get_extension().to_lower()
+        if extension == "tres" or extension == "res":
+            touched_external_resources[owner_path] = current
+            continue
+        utils_script.log_error("%s: \"%s\" reaches into %s, which is an imported or non-resource file, so the edit cannot be saved. Give the node its own resource (or use a *_override property) and set the value there" % [context, property_path, owner_path])
+        return false
+    return true
+
+func save_touched_external_resources() -> bool:
+    # Call after the owning scene/resource saved. Returns false on the first failure.
+    for owner_path in touched_external_resources.keys():
+        var save_error := ResourceSaver.save(touched_external_resources[owner_path], str(owner_path))
+        if save_error != OK:
+            utils_script.log_error("Failed to save %s, which an indexed property edited: %s" % [str(owner_path), error_string(save_error)])
+            return false
+        utils_script.log_info("Also saved %s: an indexed property edited that file's resource, so every scene referencing it sees the change" % str(owner_path))
+    touched_external_resources.clear()
+    return true
+
+func _indexed_property_info(target: Object, property_path: String) -> Dictionary:
+    # "material:shader_parameter/tint" -> the ShaderMaterial's own entry for
+    # "shader_parameter/tint". A path that ends inside a value type ("position:x")
+    # has no property entry and yields {}.
+    var parts := property_path.split(":")
+    var current: Variant = target
+    for index in range(parts.size() - 1):
+        if not (current is Object):
+            return {}
+        current = (current as Object).get(parts[index])
+    if current is Object:
+        return _property_info(current as Object, parts[parts.size() - 1])
+    return {}
+
+func _coerce_color_string(info: Dictionary, value: Variant, context: String) -> Dictionary:
+    # A Color property the engine converts itself ("modulate": "#ff0000") never
+    # needed help, but a *dynamic* one does: ShaderMaterial stores whatever it is
+    # handed, so "shader_parameter/tint": "#ff0000" used to be saved as `null`
+    # and reported as success. Convert a colour string when the declared type is
+    # Color; refuse one that is not a colour instead of dropping it.
+    if info.is_empty() or int(info[&"type"]) != TYPE_COLOR or not (value is String or value is StringName):
+        return {&"ok": true, &"value": value}
+    var text := str(value)
+    var sentinel := Color(-1.0, -1.0, -1.0, -1.0)
+    var parsed := Color.from_string(text, sentinel)
+    if parsed == sentinel:
+        utils_script.log_error("%s: \"%s\" is not a colour. Use \"#rrggbb\"/\"#rrggbbaa\", a named colour, or {\"__type\": \"Color\", \"r\": 1, \"g\": 0, \"b\": 0, \"a\": 1}" % [context, text])
+        return {&"ok": false}
+    return {&"ok": true, &"value": parsed}
 
 func _property_info(target: Object, property_name: String) -> Dictionary:
     for entry in target.get_property_list():
@@ -508,6 +640,17 @@ func _create_script_resource(dictionary: Dictionary, context: String) -> Resourc
     return _populate_resource(resource, dictionary, context)
 
 func _populate_resource(resource: Resource, dictionary: Dictionary, context: String) -> Resource:
+    # A property written next to __resource_type instead of under "properties"
+    # used to be dropped without a word: {"__resource_type": "RectangleShape2D",
+    # "size": {...}} built a default-sized shape and the op reported success.
+    var structural_keys: Array = ["__resource_type", "__script", "resource_name", "properties", "method_calls"]
+    var stray_keys: Array = []
+    for key in dictionary.keys():
+        if not structural_keys.has(str(key)):
+            stray_keys.append(str(key))
+    if not stray_keys.is_empty():
+        utils_script.log_error("%s has keys an inline resource does not read: %s. Put the resource's own properties under \"properties\", e.g. {\"__resource_type\": \"%s\", \"properties\": {\"%s\": ...}}" % [context, ", ".join(stray_keys), resource.get_class(), stray_keys[0]])
+        return null
     if dictionary.has("resource_name"):
         resource.resource_name = str(dictionary.get("resource_name"))
     if dictionary.has("properties") and not apply_properties(resource, dictionary.get("properties"), context + ".properties"):

@@ -3,6 +3,7 @@ extends SceneTree
 
 var codec_script = preload("../core/variant_codec.gd")
 var image_describe_script = preload("../core/image_describe.gd")
+var spatial_describe_script = preload("../core/spatial_describe.gd")
 var codec = codec_script.new()
 var scenario: Dictionary = {}
 var scene_root: Node
@@ -10,13 +11,17 @@ var assertion_results: Array = []
 var screenshots: Array = []
 var ui_reports: Array = []
 var tree_dumps: Array = []
+var spatial_reports: Array = []
 var errors: Array[String] = []
 
 const STEP_TYPES = [
     "wait_frames", "wait_seconds", "action", "key", "mouse_button", "mouse_motion",
     "joypad_button", "joypad_motion", "assert", "wait_until", "set_property",
-    "screenshot", "ui_report", "dump_tree", "log_marker"
+    "screenshot", "ui_report", "dump_tree", "spatial_report", "log_marker"
 ]
+
+const SPATIAL_DIMENSIONS = ["auto", "2d", "3d"]
+const SPATIAL_ASCII_BOUNDS = ["content", "camera"]
 
 # Keys accepted inside a screenshot step's "expect" and "describe" objects. A
 # typo in either must be rejected rather than silently checking nothing.
@@ -65,6 +70,21 @@ func _init() -> void:
     call_deferred("_run")
 
 func _run() -> void:
+    # A misspelled top-level key ("scene" for "scene_path") used to surface as a
+    # bare "Failed to load scene: " — name the keys that exist instead.
+    var top_level_keys: Array = ["scene_path", "viewport_size", "settle_frames", "steps", "assertions",
+        "log_assertions", "log_errors", "performance_frames", "performance_assertions"]
+    # Free-form annotations stay legal so a hand-written scenario can carry a title.
+    var annotation_keys: Array = ["name", "description", "comment", "notes"]
+    for key in scenario.keys():
+        var key_text := str(key)
+        if top_level_keys.has(key_text) or annotation_keys.has(key_text) or key_text.begins_with("_"):
+            continue
+        _fail("Unknown scenario key: %s. Top-level keys are: %s" % [key_text, ", ".join(top_level_keys)])
+    if str(scenario.get("scene_path", "")).is_empty():
+        _fail("scenario.scene_path is required, e.g. {\"scene_path\": \"res://scenes/main.tscn\", \"steps\": [...]}")
+        _finish({})
+        return
     var scene_path := _normalize_res_path(scenario.get("scene_path", ""))
     var packed = load(scene_path)
     if not (packed is PackedScene):
@@ -208,6 +228,9 @@ func _run_step(step: Dictionary, index: int) -> bool:
                 return false
         "dump_tree":
             if not _run_dump_tree(step, index):
+                return false
+        "spatial_report":
+            if not await _run_spatial_report(step, index):
                 return false
         "log_marker":
             print("[SCENARIO] " + str(step.get("message", "marker")))
@@ -797,6 +820,161 @@ func _format_value(value: Variant) -> String:
         _:
             return str(value)
 
+func _run_spatial_report(step: Dictionary, index: int) -> bool:
+    # World-space sibling of ui_report: where every node actually sits, whether
+    # the camera can see it, and whether a body is standing on the floor or
+    # buried in it. ui_report answers the same questions for Control rects;
+    # neither one needs a rendered frame.
+    var label := str(step.get("label", "steps[%d]" % index))
+    var node_path := str(step.get("node_path", "."))
+    var subtree_root := _resolve_node(node_path)
+    if subtree_root == null:
+        _fail("Step %d spatial_report node not found: %s (use \".\" for the scene root or a path relative to it; a dump_tree step lists the real paths)" % [index, node_path])
+        return false
+
+    var dimension := str(step.get("dimension", "auto"))
+    if not SPATIAL_DIMENSIONS.has(dimension):
+        _fail("Step %d spatial_report dimension must be one of %s; got '%s'" % [index, ", ".join(SPATIAL_DIMENSIONS), dimension])
+        return false
+
+    var ascii_bounds := str(step.get("ascii_bounds", "content"))
+    if not SPATIAL_ASCII_BOUNDS.has(ascii_bounds):
+        _fail("Step %d spatial_report ascii_bounds must be one of %s; got '%s'" % [index, ", ".join(SPATIAL_ASCII_BOUNDS), ascii_bounds])
+        return false
+
+    var finding_types: Array = spatial_describe_script.FINDING_TYPES
+    var fail_on: Array = []
+    var raw_fail_on: Variant = step.get("fail_on", [])
+    if not (raw_fail_on is Array):
+        _fail("Step %d spatial_report fail_on must be an array of finding ids, or [\"any\"]" % index)
+        return false
+    for raw_kind in raw_fail_on as Array:
+        var kind := str(raw_kind)
+        if kind == "any":
+            fail_on = finding_types.duplicate()
+            break
+        if not finding_types.has(kind):
+            _fail("Step %d spatial_report fail_on has unknown finding id '%s' (expected \"any\" or one of %s)" % [index, kind, ", ".join(PackedStringArray(finding_types))])
+            return false
+        fail_on.append(kind)
+
+    var expect_on_screen := _spatial_paths(step.get("expect_on_screen", []))
+    var expect_visible := _spatial_paths(step.get("expect_visible", []))
+    for wanted in expect_on_screen + expect_visible:
+        if _resolve_node(str(wanted)) == null:
+            _fail("Step %d spatial_report expects a node at '%s', which does not exist. Run a dump_tree step first and paste a path from it." % [index, str(wanted)])
+            return false
+
+    # One process frame flushes any transform written by an earlier step, and
+    # one physics frame is what makes the direct space state agree with those
+    # transforms — without it embedded_in_static would answer about last frame.
+    await _wait_frames(max(int(step.get("settle_frames", 1)), 1))
+    await physics_frame
+
+    var options := {
+        "dimension": dimension,
+        "include_hidden": bool(step.get("include_hidden", false)),
+        "classes": step.get("classes", []),
+        "max_nodes": int(step.get("max_nodes", spatial_describe_script.DEFAULT_MAX_NODES)),
+        "ascii": bool(step.get("ascii", false)),
+        "ascii_size": step.get("ascii_size", {}),
+        "ascii_bounds": ascii_bounds,
+        "expect_on_screen": expect_on_screen,
+        "expect_visible": expect_visible,
+        "check_occlusion": bool(step.get("check_occlusion", false))
+    }
+    # Omitted rather than defaulted to 0: a zero margin makes a body that merely
+    # rests on the floor read as embedded in it.
+    if step.has("embed_margin"):
+        var embed_margin := float(step.get("embed_margin", 0.0))
+        if embed_margin > 0.0:
+            _fail("Step %d spatial_report embed_margin must be zero or negative (it shrinks the query shape); got %s. The defaults are -1.0 in 2D and -0.01 in 3D." % [index, str(embed_margin)])
+            return false
+        options["embed_margin"] = embed_margin
+    var described: Variant = spatial_describe_script.describe(subtree_root, scene_root, options)
+    if not (described is Dictionary):
+        _fail("Step %d spatial_report produced no report for %s" % [index, node_path])
+        return false
+
+    var report := {"label": label, "node_path": node_path}
+    report.merge(described as Dictionary)
+
+    var findings: Array = report["findings"]
+    var type_counts := {}
+    for raw_finding in findings:
+        var finding: Dictionary = raw_finding
+        var finding_type := str(finding["type"])
+        type_counts[finding_type] = int(type_counts.get(finding_type, 0)) + 1
+    var gated: Array = []
+    for raw_finding in findings:
+        var finding: Dictionary = raw_finding
+        if fail_on.has(str(finding["type"])):
+            gated.append(finding)
+    report["passed"] = gated.is_empty()
+
+    var raw_path := str(step.get("path", ""))
+    if not raw_path.is_empty():
+        var absolute_path := raw_path
+        if raw_path.begins_with("res://") or raw_path.begins_with("user://"):
+            absolute_path = ProjectSettings.globalize_path(raw_path)
+        var directory_error := DirAccess.make_dir_recursive_absolute(absolute_path.get_base_dir())
+        if directory_error != OK and directory_error != ERR_ALREADY_EXISTS:
+            _fail("Failed to create spatial_report directory: " + absolute_path.get_base_dir())
+            return false
+        report["file"] = absolute_path
+        var file := FileAccess.open(absolute_path, FileAccess.WRITE)
+        if file == null:
+            _fail("Failed to write spatial_report %s: %s" % [absolute_path, error_string(FileAccess.get_open_error())])
+            return false
+        file.store_string(JSON.stringify(report, "  "))
+        file.close()
+
+    spatial_reports.append(report)
+    var counts: Dictionary = report["counts"]
+    var camera_info: Dictionary = report["camera"]
+    print("[SCENARIO] spatial_report %s dim=%s nodes=%d on_screen=%d off_screen=%d screen_space=%d findings=%d%s camera=%s" % [
+        label, str(report["dimension"]),
+        int(counts["nodes"]), int(counts["on_screen"]), int(counts["off_screen"]), int(counts["screen_space"]),
+        findings.size(), _spatial_counts_text(type_counts),
+        str(camera_info["path"]) if not camera_info.is_empty() else "none"
+    ])
+    if bool(report["truncated"]):
+        print("[SCENARIO] spatial_report %s %s" % [label, str(report["truncation_note"])])
+    for raw_finding in findings:
+        var finding: Dictionary = raw_finding
+        print("[SCENARIO] spatial_report %s finding %s: %s" % [label, str(finding["type"]), str(finding["message"])])
+    if report.has("ascii"):
+        var rows: Array = report["ascii"]
+        print("[SCENARIO] spatial_report %s ascii %dx%d bounds=%s %s" % [
+            label, (str(rows[0]) if not rows.is_empty() else "").length(), rows.size(),
+            str(report["ascii_bounds_rect"]), str(report["ascii_axes"])
+        ])
+        for row in rows:
+            print(str(row))
+        var legend: Dictionary = report["ascii_legend"]
+        for symbol in legend:
+            print("  %s = %s" % [str(symbol), str(legend[symbol])])
+    for finding in gated:
+        errors.append("Spatial finding (%s) in %s: %s" % [str(finding["type"]), label, str(finding["message"])])
+    return true
+
+func _spatial_paths(value: Variant) -> Array:
+    var out: Array = []
+    if value is Array:
+        for entry in value as Array:
+            out.append(str(entry))
+    elif value is String or value is StringName:
+        out.append(str(value))
+    return out
+
+func _spatial_counts_text(type_counts: Dictionary) -> String:
+    if type_counts.is_empty():
+        return ""
+    var parts: Array = []
+    for finding_type in type_counts:
+        parts.append("%s:%d" % [str(finding_type), int(type_counts[finding_type])])
+    return " (" + ", ".join(PackedStringArray(parts)) + ")"
+
 func _collect_controls(node: Node, path: String, parent_path: String, out: Array) -> void:
     if node is Control:
         out.append({"node": node, "path": path, "parent_path": parent_path})
@@ -1005,6 +1183,7 @@ func _finish(performance: Dictionary) -> void:
         "screenshots": screenshots,
         "ui_reports": ui_reports,
         "tree_dumps": tree_dumps,
+        "spatial_reports": spatial_reports,
         "performance": performance,
         "errors": errors
     }

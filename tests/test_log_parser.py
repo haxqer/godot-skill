@@ -70,7 +70,7 @@ def test_runtime_script_error():
     assert diag["line"] == 4
     assert diag["function"] == "_ready"
     assert diag["stack"] == [{"function": "_ready", "file": "res://scripts/main.gd", "line": 4}]
-    assert report["counts"] == {"total": 1, "errors": 1, "parse_errors": 0, "warnings": 0}
+    assert report["counts"] == {"total": 1, "errors": 1, "parse_errors": 0, "warnings": 0, "info": 0}
 
 
 def test_push_error_uses_backtrace_location_not_cpp():
@@ -258,6 +258,102 @@ def test_quoted_path_never_overrides_a_real_location():
     )
     diag = _only(parse_log(log))
     assert diag["file"] == "res://scripts/main.gd" and diag["line"] == 4
+
+
+def test_exit_bookkeeping_is_info_not_an_error() -> None:
+    """Looping music still playing when --quit-after fires makes the engine print
+    ERROR/WARNING lines on the way out. They are shutdown bookkeeping: listed and
+    explained, but never counted as an error or a warning, so a game with
+    background music does not fail every run."""
+    log = (
+        "Godot Engine v4.7.stable.official - https://godotengine.org\n"
+        "ERROR: 1 resources still in use at exit (run with --verbose for details).\n"
+        "   at: clear (core/io/resource.cpp:810)\n"
+        "WARNING: 2 ObjectDB instances were leaked at exit (run with `--verbose` for details).\n"
+        "   at: cleanup (core/object/object.cpp:2535)\n"
+        "ERROR: 1 RID allocations of type 'P11GodotBody2D' were leaked at exit.\n"
+        'WARNING: 1 RID of type "CanvasItem" was leaked.\n'
+        "   at: _free_rids (servers/rendering/renderer_canvas_cull.cpp:2733)\n"
+    )
+    report = parse_log(log)
+    assert report["counts"] == {"total": 4, "errors": 0, "parse_errors": 0, "warnings": 0, "info": 4}, report["counts"]
+    for diagnostic in report["diagnostics"]:
+        assert diagnostic["severity"] == "info" and diagnostic["category"] == "exit_leak", diagnostic
+        assert "audio" in diagnostic["suggested_fix"] and "--verbose" in diagnostic["suggested_fix"]
+
+    # A real error in the same log still counts, and sorts ahead of the bookkeeping.
+    mixed = parse_log("SCRIPT ERROR: Invalid call. Nonexistent function 'nope' in base 'Node'.\n"
+                      "          at: _ready (res://main.gd:4)\n" + log)
+    assert mixed["counts"]["errors"] == 1 and mixed["counts"]["info"] == 4, mixed["counts"]
+    assert mixed["diagnostics"][0]["severity"] == "script_error", mixed["diagnostics"][0]
+
+    # --no-warnings means errors only: the bookkeeping goes with the warnings.
+    assert parse_log(log, include_warnings=False)["counts"]["total"] == 0
+
+
+# Verbatim from godot 4.7.stable on ubuntu 24.04 under Xvfb with no GPU and no
+# sound card (ci/Dockerfile, which is what CI runs on): the engine probes
+# Vulkan and ALSA, prints the failures as ERRORs, and falls back to OpenGL 3 and
+# the dummy audio driver. The frame that follows renders and screenshots fine.
+HOST_CAPABILITY_LOG = """Godot Engine v4.7.stable.official.5b4e0cb0f - https://godotengine.org
+ERROR: Required Vulkan instance extension VK_KHR_surface not found.
+   at: _initialize_instance_extensions (drivers/vulkan/rendering_context_driver_vulkan.cpp:494)
+ERROR: Condition "err != OK" is true. Returning: err
+   at: initialize (drivers/vulkan/rendering_context_driver_vulkan.cpp:907)
+WARNING: Your video card drivers seem not to support the required Vulkan version, switching to OpenGL 3.
+     at: DisplayServerX11 (platform/linuxbsd/x11/display_server_x11.cpp:7124)
+ERROR: Condition "status < 0" is true. Returning: ERR_CANT_OPEN
+   at: init_output_device (drivers/alsa/audio_driver_alsa.cpp:97)
+WARNING: All audio drivers failed, falling back to the dummy driver.
+     at: initialize (servers/audio/audio_server.cpp:258)
+"""
+
+
+def test_gpu_less_host_driver_probes_are_info_not_errors() -> None:
+    """A Linux box with no GPU and no sound card makes the engine report its
+    failed driver probes as ERRORs before it falls back. They are the host's
+    hardware, not the project: counting them made every windowed scenario fail
+    on CI, and the `can_render()` probes that gate the real-render tests then
+    reported "no framebuffer" on a machine that renders perfectly well."""
+    report = parse_log(HOST_CAPABILITY_LOG)
+    assert report["counts"] == {"total": 5, "errors": 0, "parse_errors": 0,
+                                "warnings": 2, "info": 3}, report["counts"]
+    downgraded = [d for d in report["diagnostics"] if d["category"] == "host_capability"]
+    assert len(downgraded) == 3, report["diagnostics"]
+    for diagnostic in downgraded:
+        assert diagnostic["severity"] == "info", diagnostic
+        assert "no GPU" in diagnostic["suggested_fix"], diagnostic["suggested_fix"]
+    # The two fallback notices stay warnings: they are the engine telling the
+    # reader which driver it ended up on, which is worth seeing.
+    assert {d["severity"] for d in report["diagnostics"] if d["category"] != "host_capability"} == {"warning"}
+
+
+def test_the_host_capability_downgrade_is_keyed_on_the_driver_source_only() -> None:
+    """The downgrade must not become a blanket amnesty for the message text: two
+    of the three lines are generic engine assertions that a project can absolutely
+    provoke, and a real rendering failure is reported from servers/rendering."""
+    project_error = (
+        'ERROR: Condition "err != OK" is true. Returning: err\n'
+        "   at: _ready (res://scripts/main.gd:4)\n"
+    )
+    shader_error = (
+        "ERROR: Shader compilation failed.\n"
+        "   at: _compile_shader (servers/rendering/renderer_rd/shader_rd.cpp:100)\n"
+    )
+    report = parse_log(HOST_CAPABILITY_LOG + project_error + shader_error)
+    assert report["counts"]["errors"] == 2, report["counts"]
+    assert report["counts"]["info"] == 3, report["counts"]
+    kept = [d for d in report["diagnostics"] if d["severity"] == "error"]
+    assert {d["file"] for d in kept} == {"res://scripts/main.gd", None}, kept
+    # The identical message appears twice, once from the driver and once from the
+    # project; only the project's copy is still an error.
+    same_message = [d for d in report["diagnostics"]
+                    if d["message"] == 'Condition "err != OK" is true. Returning: err']
+    assert sorted(d["severity"] for d in same_message) == ["error", "info"], same_message
+
+    # Errors only: the downgraded probes go with the warnings, the real ones stay.
+    errors_only = parse_log(HOST_CAPABILITY_LOG + project_error + shader_error, include_warnings=False)
+    assert errors_only["counts"]["total"] == 2, errors_only
 
 
 def main() -> None:

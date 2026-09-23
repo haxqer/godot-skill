@@ -69,9 +69,10 @@ func _inspect_source(source_path: String) -> Dictionary:
             issues.append("imported destination is missing: " + str(destination))
 
     var status := "invalid" if not issues.is_empty() else "ok"
-    if status == "ok" and FileAccess.get_modified_time(source_path) > FileAccess.get_modified_time(sidecar_path):
+    var stale_reason := _stale_reason(source_path, sidecar_path, destinations) if status == "ok" else ""
+    if not stale_reason.is_empty():
         status = "stale"
-        issues.append("source is newer than import sidecar")
+        issues.append(stale_reason)
     return {
         "source_path": source_path,
         "import_path": sidecar_path,
@@ -81,6 +82,48 @@ func _inspect_source(source_path: String) -> Dictionary:
         "destinations": destinations,
         "issues": issues
     }
+
+# Whether the imported data still matches the source. Decided the way the editor
+# decides it: by the source md5 the importer recorded next to the destination
+# (`.godot/imported/<name>-<hash>.md5`), never by timestamps. A rewrite that
+# produces identical bytes (regenerating art from the same ASCII, `cp` over a
+# file, a checkout) leaves the source newer than its `.import` sidecar forever,
+# because a re-import that changes nothing rewrites neither the sidecar nor the
+# destination — a timestamp rule reports such a project as broken until someone
+# touches the sidecar by hand. Returns "" when the import is current.
+func _stale_reason(source_path: String, sidecar_path: String, destinations: Array) -> String:
+    var record_path := _md5_record_path(destinations)
+    if record_path.is_empty() or not FileAccess.file_exists(record_path):
+        # No record: this machine never imported the source (a fresh checkout that
+        # carries `.import` files but no `.godot/`). Fall back to timestamps against
+        # the destination — which does not exist either in that case, and that was
+        # already reported above — so this only fires for a hand-made destination.
+        if FileAccess.get_modified_time(source_path) > FileAccess.get_modified_time(sidecar_path):
+            return "source is newer than import sidecar and no import record exists (run --import)"
+        return ""
+    var record := ConfigFile.new()
+    if record.load(record_path) != OK:
+        return "import record cannot be parsed: " + record_path
+    var recorded := str(record.get_value("", "source_md5", ""))
+    if recorded.is_empty():
+        return "import record carries no source_md5: " + record_path
+    var actual := FileAccess.get_md5(source_path)
+    if actual != recorded:
+        return "source changed since it was imported (md5 %s, import record %s); run --import" % [actual.substr(0, 8), recorded.substr(0, 8)]
+    return ""
+
+# `res://.godot/imported/hero.png-3f4a….ctex` -> `res://.godot/imported/hero.png-3f4a….md5`.
+# Variant destinations (`…-<hash>.s3tc.ctex`) share the one record, so the name is
+# cut right after the 32-hex hash rather than at the last extension.
+func _md5_record_path(destinations: Array) -> String:
+    var hash_pattern := RegEx.create_from_string("^(.*-[0-9a-f]{32})")
+    for destination in destinations:
+        var path := str(destination)
+        var directory := path.get_base_dir()
+        var found := hash_pattern.search(path.get_file())
+        if found != null:
+            return directory.path_join(found.get_string(1) + ".md5")
+    return ""
 
 func _normalize_directory(path_value: Variant) -> String:
     var path := str(path_value).strip_edges().replace("\\", "/")

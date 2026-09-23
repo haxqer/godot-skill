@@ -35,6 +35,10 @@ func execute(params: Dictionary) -> void:
     if save_error != OK:
         utils_script.log_error("Failed to save resource %s: %s" % [target_path, error_string(save_error)])
         return
+    # An indexed path such as "next_pass:shader_parameter/width" edits another
+    # saved file's resource; saving only this one used to lose that edit.
+    if not codec.save_touched_external_resources():
+        return
 
     var result := {
         "ok": true,
