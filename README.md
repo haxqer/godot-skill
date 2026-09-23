@@ -73,11 +73,17 @@ software-GL failure is found before it reaches CI:
 It builds `ci/Dockerfile` (Ubuntu 24.04, python 3.12, Mesa software GL so the
 Compatibility renderer works without a GPU, and the Godot editor build pinned by
 the `GODOT_VERSION` build arg), then runs the exact CI command:
-`xvfb-run -a --server-args="-screen 0 1280x720x24" ./scripts/run_tests.sh`. The
-image is cached after the first build. Your checkout is mounted read-only and
+`xvfb-run -a --server-args="-screen 0 1280x720x24" ./scripts/run_tests.sh`.
+Before that, again exactly as CI does, it runs `scripts/confirm_framebuffer.sh`
+under the same Xvfb, so an image that cannot render says so instead of reporting
+a green suite in which every real-render test skipped itself. The image is
+cached after the first build. Your checkout is mounted read-only and
 copied inside the container, and `PYTHONDONTWRITEBYTECODE=1` is set, so a run
 cannot leave anything behind in your working tree. The script exits with the
-suite's status.
+suite's status. The checkout has to live on a path your Docker VM shares (colima
+shares only your home directory by default); anywhere else mounts as an empty
+directory, and the script stops with a message saying so instead of failing
+with "not found".
 
 ## Install
 

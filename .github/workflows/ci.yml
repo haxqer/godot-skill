@@ -85,30 +85,7 @@ jobs:
       # before this existed, a GPU-less Linux box failed the probe for an
       # unrelated reason and skipped all of them.
       - name: Confirm the framebuffer renders
-        run: |
-          set -euo pipefail
-          work="$(mktemp -d)"
-          cp -R tests/fixtures/minimal_project "$work/project"
-          cat > "$work/probe.json" <<JSON
-          {"scene_path": "scenes/existing_ui.tscn",
-           "viewport_size": {"width": 64, "height": 64},
-           "steps": [{"type": "screenshot", "path": "$work/probe.png", "expect": {"not_blank": true}}],
-           "assertions": []}
-          JSON
-          xvfb-run -a --server-args="-screen 0 1280x720x24" \
-            python3 skill/godot/scripts/debug/run_scenario.py "$work/project" "$work/probe.json" \
-            > "$work/out.json"
-          python3 - "$work/out.json" <<'PY'
-          import json, sys
-          report = json.load(open(sys.argv[1]))
-          shots = report.get("screenshots") or []
-          if not report.get("ok") or not shots or shots[0]["summary"]["blank"]:
-              print(json.dumps(report, indent=2)[:4000])
-              raise SystemExit("no usable frame: every real-render test would skip itself")
-          summary = shots[0]["summary"]
-          print(f"framebuffer ok: {summary['width']}x{summary['height']}, "
-                f"{summary['unique_colors']} colours")
-          PY
+        run: xvfb-run -a --server-args="-screen 0 1280x720x24" ./scripts/confirm_framebuffer.sh
 
       - name: Run the test suite
         run: xvfb-run -a --server-args="-screen 0 1280x720x24" ./scripts/run_tests.sh

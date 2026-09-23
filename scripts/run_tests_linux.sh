@@ -4,9 +4,15 @@
 # The suite normally runs on macOS; CI runs it on ubuntu-latest with python 3.12
 # under Xvfb. This script closes that gap locally: it builds the image in
 # ci/Dockerfile (ubuntu 24.04 + python 3.12 + Mesa software GL + the pinned
-# Godot editor build), copies the checkout into the container, and runs
+# Godot editor build), copies the checkout into the container, and runs CI's two
+# commands in CI's order —
+#   xvfb-run -a --server-args="-screen 0 1280x720x24" ./scripts/confirm_framebuffer.sh
 #   xvfb-run -a --server-args="-screen 0 1280x720x24" ./scripts/run_tests.sh
-# which is the exact command in .github/workflows/ci.yml.
+# which are the exact commands in .github/workflows/ci.yml. The framebuffer gate
+# runs first, before the whole suite and before a named subset alike, for the
+# reason CI runs it: every real-render test skips itself when it cannot get a
+# frame, so an image whose GL is broken would otherwise report a green run with
+# a dozen tests quietly not executed.
 #
 # Usage:
 #   scripts/run_tests_linux.sh                                  # the whole suite
@@ -95,6 +101,22 @@ fi
 env_args=()
 [ -n "${GODOT_BIN:-}" ] && env_args+=(-e "GODOT_BIN=${GODOT_BIN}")
 
+# A bind mount of a host path the Docker VM does not share is not an error: it
+# silently produces an EMPTY /repo (colima shares only your home directory by
+# default; Docker Desktop shares what its File Sharing settings list). The copy
+# inside the container then copies nothing and the run dies with a bare
+# "./scripts/run_tests.sh: not found", exit 127, which says nothing about the
+# real cause. Measured: a checkout under /private/tmp on a colima host does it
+# every time. So the mount is probed first, in the same image, before anything
+# depends on it.
+if ! "$docker_bin" run --rm ${platform_args[@]+"${platform_args[@]}"} \
+     -v "$repo_root:/repo:ro" "$image" test -f /repo/scripts/run_tests.sh; then
+  echo "error: $repo_root mounts as an empty directory inside the Docker VM, so it is not on a path the VM shares." >&2
+  echo "       colima shares only your home directory by default; Docker Desktop shares the paths in Settings > Resources > File sharing." >&2
+  echo "       Move the checkout under a shared path, or add this one to the VM's mounts, then run again." >&2
+  exit 1
+fi
+
 if [ "$shell_only" = 1 ]; then
   exec "$docker_bin" run --rm -it --init ${platform_args[@]+"${platform_args[@]}"} ${env_args[@]+"${env_args[@]}"} \
     -e PYTHONDONTWRITEBYTECODE=1 \
@@ -111,6 +133,12 @@ cp -a /repo/. /work/
 cd /work
 find . -name __pycache__ -type d -prune -exec rm -rf {} + 2>/dev/null || true
 export PYTHONDONTWRITEBYTECODE=1
+# The framebuffer gate CI runs, the same script under the same Xvfb, before
+# either run below: without it a container with broken GL turns every
+# real-render test into a SKIP and still reports success. It sits above the
+# branch so a named subset is gated exactly like the full suite.
+echo "=== scripts/confirm_framebuffer.sh"
+xvfb-run -a --server-args="-screen 0 1280x720x24" ./scripts/confirm_framebuffer.sh || exit $?
 if [ "$#" -eq 0 ]; then
   # Deliberately not replaced with exec: xvfb-run waits for Xvfb to hand it a
   # SIGUSR1, and a container PID 1 only receives signals it already has a
